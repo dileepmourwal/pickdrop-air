@@ -1,0 +1,114 @@
+rules_version = '2';
+// Pick & Drop security rules. Replace OWNER_UID below with your user ID
+// (the app shows it after you press "Staff sign in").
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner() { return signedIn() && request.auth.uid == "SUMyOgeJtfOYEYAfj3PK5bPsQwk2"; }
+    function roles() {
+      return exists(/databases/$(database)/documents/roles/managers)
+        ? get(/databases/$(database)/documents/roles/managers).data : {};
+    }
+    function myRole() { return signedIn() ? roles().get(request.auth.uid, {}) : {}; }
+    function active() { return myRole().get('off', false) == false; }
+    // Organizers: role "manager" (shown as Organizer). Older entries have no role but list tournaments.
+    function isManager() { return active() && (myRole().get('role', '') == 'manager'
+                                  || (myRole().get('role', '') == '' && (myRole().get('all', false) == true || myRole().get('tids', []).size() > 0))); }
+    function managerAll() { return isManager() && myRole().get('all', false) == true; }
+    function managesTour(tid) {
+      return isOwner() || managerAll() || (isManager() && tid in myRole().get('tids', []))
+        || (isManager() && exists(/databases/$(database)/documents/tournaments/$(tid))
+            && get(/databases/$(database)/documents/tournaments/$(tid)).data.get('createdBy', '') == request.auth.uid);
+    }
+    function jreqPath(tid) { return /databases/$(database)/documents/staff/$(tid)/jreq/$(request.auth.uid); }
+    function judgesTour(tid) {
+      return (active() && myRole().get('role', '') == 'judge' && tid in myRole().get('tids', []))
+        || (signedIn() && exists(jreqPath(tid)) && get(jreqPath(tid)).data.get('status', '') == 'ok');
+    }
+    function staff(tid) { return managesTour(tid) || judgesTour(tid); }
+
+    // Public results: anyone can read, only the organizers change them.
+    match /tournaments/{tid} {
+      allow read: if true;
+      allow create: if isOwner() || managerAll()
+        || (isManager() && request.resource.data.get('createdBy', '') == request.auth.uid);
+      allow update, delete: if managesTour(tid);
+      match /matches/{id} { allow read: if true; allow write: if managesTour(tid); }
+      match /skills/{id}  { allow read: if true; allow write: if managesTour(tid); }
+      match /history/{id} { allow read, write: if managesTour(tid); }
+    }
+    match /live/{lid} {   // timer for second screens: "<tid>" or "<tid>~f2"
+      allow read: if true;
+      allow write: if managesTour(lid.split('~')[0]);
+    }
+
+    // Judging is private: organizers, and judges for their own tournaments.
+    match /judging/{tid} {   // chosen award winners
+      allow read: if staff(tid);
+      allow write: if managesTour(tid);
+      match /rubrics/{rid} {
+        allow read: if staff(tid);
+        allow create, update: if managesTour(tid)
+          || (judgesTour(tid) && request.resource.data.get('by', '') == request.auth.uid
+              && (resource == null || resource.data.get('by', '') == request.auth.uid));
+        allow delete: if managesTour(tid)
+          || (judgesTour(tid) && resource.data.get('by', '') == request.auth.uid);
+      }
+    }
+
+    // Each tournament's judge link code and its judges (asking or approved). Only its organizers manage them.
+    match /staff/{tid} {
+      allow read, write: if managesTour(tid);
+      match /jreq/{uid} {
+        allow read: if managesTour(tid) || (signedIn() && uid == request.auth.uid);
+        allow create: if signedIn() && uid == request.auth.uid
+          && request.resource.data.uid == uid && request.resource.data.tid == tid
+          && request.resource.data.status == 'pending'
+          && exists(/databases/$(database)/documents/staff/$(tid))
+          && request.resource.data.code == get(/databases/$(database)/documents/staff/$(tid)).data.code;
+        allow update: if managesTour(tid);
+        allow delete: if managesTour(tid) || (signedIn() && uid == request.auth.uid);
+      }
+    }
+
+    // Team check-in at the venue: anyone holding the tournament's current check-in code may mark a team as arrived.
+    match /checkins/{tid}/teams/{teamId} {
+      allow read, delete: if managesTour(tid);
+      allow create, update: if request.resource.data.keys().hasOnly(['at', 'code'])
+        && request.resource.data.at is int
+        && exists(/databases/$(database)/documents/staff/$(tid))
+        && request.resource.data.code == get(/databases/$(database)/documents/staff/$(tid)).data.get('ccode', '~none~');
+    }
+
+    // Roles: everyone signed in reads them (to know their own role); only the owner changes them.
+    match /roles/managers { allow read: if signedIn(); allow write: if isOwner(); }
+    // People who signed in. Each person writes only their own entry; the owner sees the list.
+    match /people/{pid} {
+      allow read: if isOwner() || (signedIn() && (pid == request.auth.uid || pid == request.auth.uid + '~req'));
+      allow write: if isOwner() || (signedIn() && (pid == request.auth.uid || pid == request.auth.uid + '~req'));
+    }
+    // Team registrations: the tournament's organizers only (they hold contact details).
+    match /registrations/{tid} {
+      allow read, write: if managesTour(tid);
+      match /teams/{rid} {
+        // Teams register themselves (signed in with Google) while the tournament's in-app registration is open.
+        function regOpen() {
+          let reg = get(/databases/$(database)/documents/tournaments/$(tid)).data.get('settings', {}).get('reg', {});
+          return reg.get('open', false) == true && reg.get('formUrl', '') == '';
+        }
+        allow read: if managesTour(tid) || (signedIn() && resource.data.get('by', '') == request.auth.uid);
+        allow create: if managesTour(tid)
+          || (signedIn() && request.resource.data.by == request.auth.uid && request.resource.data.status == 'pending'
+              && request.resource.data.keys().hasOnly(['by','at','email','whatsapp','droneId','teamName','school','schoolInst','schoolCampus','location','category','captain','participants','coach','paymentRef','slipUrl','slipUp','country','state','citizenship','captainRole','members','status','src'])
+              && regOpen());
+        allow update: if managesTour(tid);
+        allow delete: if managesTour(tid) || (signedIn() && resource.data.get('by', '') == request.auth.uid && resource.data.status == 'pending');
+      }
+    }
+    // Shared list of schools teams choose from when registering.
+    match /config/schools { allow read: if true; allow write: if isOwner() || isManager(); }
+    match /config/owner { allow read, write: if isOwner(); }
+    // Anything else is closed.
+  }
+}

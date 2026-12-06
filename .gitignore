@@ -1,0 +1,11 @@
+# Firebase local files
+.firebase/
+firebase-debug.log
+firestore-debug.log
+# old update packages and backups (not part of the app)
+update/
+index-backup.html
+deploy-update.bat
+LEEME.txt
+*.zip
+node_modules/
